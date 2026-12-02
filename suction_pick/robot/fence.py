@@ -21,6 +21,27 @@ class FenceStop(Exception):
     """The robot came too close to a virtual wall and was stopped."""
 
 
+def stop_motion(ip: str, timeout: float = 2.0, retries: int = 3, port: int = 20003) -> bool:
+    """StopMotion over a FRESH XML-RPC connection (own socket, short timeout, retries): it works while
+    another thread is blocked inside MoveL / MoveJ on the SDK's connection, and from any thread.
+    True if the controller accepted the call. The emergency-stop button of the web page uses it too."""
+    class _Timeout(xmlrpc.client.Transport):
+        def make_connection(self, host):
+            conn = super().make_connection(host)
+            conn.timeout = timeout
+            return conn
+    for _ in range(max(1, retries)):
+        try:
+            res = xmlrpc.client.ServerProxy(f"http://{ip}:{port}", transport=_Timeout()).StopMotion()
+            code = res[0] if isinstance(res, (list, tuple)) and res else res
+            if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+                continue                           # the controller refused: try again, then report failure
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def part_distances(q: np.ndarray, ee: dict, collision_tol: float):
     """Signed distance (mm) from points q (gripper frame) to each end-effector part.
 
@@ -44,12 +65,15 @@ def part_distances(q: np.ndarray, ee: dict, collision_tol: float):
 
 class Fence:
     def __init__(self, robot, ip, walls, ee, collision_tol, T_flange_tool, margin=10.0, period=0.02,
-                 arm_walls=None):
+                 arm_walls=None, stop_fn=None):
         self.robot, self.url = robot, f"http://{ip}:20003"
         self.walls, self.ee, self.tol = walls, ee, collision_tol
         self.T_flange_tool, self.margin, self.period = T_flange_tool, margin, period
         self.log = []
         self.arm_walls = arm_walls          # cubicle walls for the whole-arm check (or None)
+        # How to stop the robot when a wall is hit: () -> bool. Default: real StopMotion on `ip`;
+        # the digital twin passes its own so the whole loop runs without a controller.
+        self.stop_fn = stop_fn or (lambda: stop_motion(ip))
 
     def clearance(self, flange_pose):
         """(closest distance mm, part name, wall point) for a flange pose [x y z rx ry rz]."""
@@ -61,18 +85,7 @@ class Fence:
         return d, name, self.walls[i]
 
     def _stop(self):
-        class _Timeout(xmlrpc.client.Transport):
-            def make_connection(self, host):
-                conn = super().make_connection(host)
-                conn.timeout = 2.0
-                return conn
-        for _ in range(3):
-            try:
-                xmlrpc.client.ServerProxy(self.url, transport=_Timeout()).StopMotion()
-                return True
-            except Exception:
-                continue
-        return False
+        return bool(self.stop_fn())
 
     def watch(self, label):
         return _Watch(self, label)
@@ -83,6 +96,7 @@ class _Watch:
         self.f, self.label = fence, label
         self.best = (np.inf, "-", None)
         self.tripped = None
+        self.start_d = None                 # clearance when the move started
         self._done = threading.Event()
 
     def _sample(self):
@@ -96,7 +110,12 @@ class _Watch:
                 d, part, p = da, link, pa
         if d < self.best[0]:
             self.best = (d, part, p)
-        if d < self.f.margin and self.tripped is None:
+        if self.start_d is None:
+            self.start_d = d
+        # A move that STARTS inside the margin (e.g. right after a fence stop) may move AWAY from the wall (the way
+        # out); it is stopped only if it comes closer still.
+        closer = self.start_d >= self.f.margin or d < self.start_d - 2.0
+        if d < self.f.margin and closer and self.tripped is None:
             self.tripped = (d, part, p, pose)
             ok = self.f._stop()
             print(f"\n[FENCE] {self.label}: {part} {d:.0f} mm from the virtual wall at "

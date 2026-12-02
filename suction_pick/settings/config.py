@@ -113,8 +113,9 @@ class PlannerParams:
     clearance: float = 30.0          # pre-grasp / lift at least this far above everything near the path
     hover_radius: float = 250.0      # obstacles (bin rim) within this of the approach line set the hover height
     collision_max_points: int = 5
-    max_detailed: int = 400          # candidates that get the full (slower) checks
+    max_detailed: int = 1200         # full (slower) checks PER BOX at most
+    grasps_per_box: int = 8          # a box stops being checked once it has this many grasps
     max_grid_voxels: int = 4_000_000 # safety: refuse absurd scenes instead of crawling
-    max_results: int = 10
+    max_results: int = 40            # 2 per box after NMS: up to 20 boxes get a number per scan
     nms_distance: float = 10.0       # mm, merge near-duplicate grasps
     orient_weight: float = 10.0      # mm of centre distance worth one unit of J_orient

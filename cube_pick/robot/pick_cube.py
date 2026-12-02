@@ -158,15 +158,19 @@ class Cell:
         err, joints = (result, None) if isinstance(result, int) else result[:2]
         return joints if err == 0 and joints is not None else None
 
-    def wait_still(self):
+    def wait_still(self, settle=None):
+        """Block until the controller reports the motion done, then wait `settle` seconds (default
+        SETTLE_S, read when called). The settle is for camera frames / vacuum seal; 0 = skip it."""
         deadline = time.monotonic() + 30
         while call("GetRobotMotionDone", self.robot.GetRobotMotionDone()) != 1:
             if time.monotonic() > deadline:
                 raise TimeoutError("Robot did not stop")
             time.sleep(0.05)
-        time.sleep(SETTLE_S)
+        settle = SETTLE_S if settle is None else settle
+        if settle > 0:
+            time.sleep(settle)
 
-    def move(self, pose, vel, label):
+    def move(self, pose, vel, label, settle=None):
         # Pass the joint solution explicitly. Without it the SDK's MoveL computes IK for the
         # tool ACTIVE on the pendant (e.g. tool 0 = flange), not for `tool=gripper_tool`; the
         # joints then put the flange (not the gripper TCP) at `pose`, and the controller
@@ -177,9 +181,9 @@ class Cell:
         print(f"[MOVE] {label}: {np.round(pose, 1).tolist()} (tool {self.gripper_tool}, vel {vel})")
         call(f"MoveL {label}", self.robot.MoveL(pose, tool=self.gripper_tool, user=0,
                                                 joint_pos=list(joints), vel=vel))
-        self.wait_still()
+        self.wait_still(settle)
 
-    def move_ptp(self, pose, vel, label):
+    def move_ptp(self, pose, vel, label, settle=None):
         """Joint-space (PTP) move to a gripper pose. Use for long free-space travel: unlike MoveL
         it may change the arm's joint configuration on the way (MoveL then faults 1/33)."""
         joints = self.reachable(pose)
@@ -187,7 +191,7 @@ class Cell:
             raise RuntimeError(f"MoveJ {label}: no IK solution for {np.round(pose, 1).tolist()}")
         print(f"[MOVE] {label} (PTP): {np.round(pose, 1).tolist()} (tool {self.gripper_tool}, vel {vel})")
         call(f"MoveJ {label}", self.robot.MoveJ(list(joints), self.gripper_tool, 0, desc_pos=list(pose), vel=vel))
-        self.wait_still()
+        self.wait_still(settle)
 
     def gripper(self, closed):
         call("ActGripper", self.robot.ActGripper(2, 1))

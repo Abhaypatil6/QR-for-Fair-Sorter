@@ -5,7 +5,7 @@ candidate, each gives a rectangle (minimum-area box in its plane), and the large
 view is proposed. In the window (app/bin_ui.py) the user accepts it, picks another one, or clicks
 the 4 corners by hand. The 4 corners are saved in ROBOT BASE coordinates (bin.json). At every
 pick, walls are generated along the 4 edges
-from the board surface up to --bin_height (default 100 mm) and added to the obstacle points, so
+from the board surface up to --bin_height (default 210 mm) and added to the obstacle points, so
 the end-effector collision check keeps the cups, tool body, wrist and camera out of them and the
 hover point goes above the rim.
 """
@@ -192,6 +192,27 @@ def load(path=BIN_FILE):
         return None
 
 
+def for_args(args):
+    """The bin THIS pick works with: `args.bin_override` (an in-memory dict shaped like load()'s, set by
+    the continuous loop for the bin it just measured; never written to bin.json) or the saved bin.json."""
+    override = getattr(args, "bin_override", None)
+    bin_ = override if override is not None else load()
+    grow = float(getattr(args, "bin_grow_mm", 0.0) or 0.0)
+    return grown(bin_, grow) if bin_ is not None and grow else bin_
+
+
+def grown(bin_, mm: float):
+    """The bin outline moved `mm` outwards on all 4 sides (negative = inwards). For a bin.json that is smaller than
+    the real bin (e.g. measured on the box tops): the virtual walls then stand closer to the real cardboard walls.
+    Never written to bin.json."""
+    C = np.asarray(bin_["corners_base"], float)
+    o = C.mean(axis=0)
+    e1 = (C[1] - C[0]) / np.linalg.norm(C[1] - C[0])
+    e2 = (C[3] - C[0]) / np.linalg.norm(C[3] - C[0])
+    out = np.array([c + mm * (np.sign((c - o) @ e1) * e1 + np.sign((c - o) @ e2) * e2) for c in C])
+    return {**bin_, "corners_base": out, "size_mm": [float(v) + 2 * mm for v in bin_["size_mm"]]}
+
+
 def wall_points(bin_, height: float, step: float = 5.0, bottom: float = 0.0) -> np.ndarray:
     """Points on the 4 virtual walls: along each board edge, from `bottom` mm (negative = below the
     board, e.g. the sides of the stand) up to `height` mm above the board."""
@@ -228,17 +249,15 @@ def draw(img, bin_, height, K, T_cam_base):
         cv2.polylines(img, [np.round(uv).astype(np.int32).reshape(-1, 1, 2)], True, color, 2, cv2.LINE_AA)
     cv2.putText(img, f"bin walls {height:.0f} mm (yellow: board edge, orange: wall top)", (8, 32),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 200, 255), 1, cv2.LINE_AA)
-import rich
+
 
 def inside_mask(bin_, points):
     """(H, W) bool: points (robot base frame) whose XY lies inside the bin outline."""
     C = bin_["corners_base"][:, :2]
     P = np.nan_to_num(points[..., :2], nan=1e9)
     inside = np.ones(P.shape[:2], bool)
-    rich.print("points",C)
     u, v = C[1] - C[0], C[2] - C[1]
     sign = np.sign(u[0] * v[1] - u[1] * v[0])  # z of the 2D cross product (np.cross needs 3D)
-    rich.print("sign",sign)          # orientation of the outline
     for i in range(4):
         a, b = C[i], C[(i + 1) % 4]
         cross = (b[0] - a[0]) * (P[..., 1] - a[1]) - (b[1] - a[1]) * (P[..., 0] - a[0])

@@ -13,7 +13,7 @@ import contextlib
 import time
 
 import numpy as np
-
+import rich
 from cube_pick.config import clear_faults, connect_robot, ensure_automatic
 from cube_pick.robot.home_pos import HOME_POSE, home_joints, home_pos
 from cube_pick.robot.pick_cube import (CAM_RPY_DEFAULT, VEL_DESCEND, VEL_LIFT, VEL_TRAVEL,
@@ -52,11 +52,17 @@ def waypoints(grasp, args):
 class Vacuum:
     """Suction output(s) plus an optional release output (e.g. blow-off valve), pulsed on release."""
 
-    def __init__(self, robot, outputs, tool_io, n_cups, release=None, release_time=2.0):
+    def __init__(self, robot, outputs, tool_io, n_cups, release=None, release_time=2.0, sleep=None, keep_on=False, release_delay=0.3):
         if len(outputs) not in (1, n_cups):
             raise ValueError(f"--vacuum_do needs 1 output (shared) or {n_cups} (one per cup).")
         self.robot, self.outputs, self.tool_io = robot, outputs, tool_io
         self.release_port, self.release_time = release, release_time
+        # keep_on: the suction output (pump) stays ON between cycles so the pressure is already there at the next
+        # grasp; a release then only pulses the blow-off output. Only possible WITH a release output - without
+        # one the suction must go off to let go of the parcel.
+        self.keep_on = bool(keep_on) and release is not None
+        self.release_delay = max(0.0, float(release_delay))   # DO(suction) OFF first, THEN DO(release) ON
+        self._sleep = sleep or time.sleep      # the loop passes an interruptible sleep (emergency stop)
 
     def _set(self, port, on):
         fn = self.robot.SetToolDO if self.tool_io else self.robot.SetDO
@@ -67,22 +73,34 @@ class Vacuum:
             self._set(self.release_port, False)
 
     def release(self):
-        """Suction OFF and release output ON at the same moment, release OFF after release_time."""
-        for port in self.outputs:
-            self._set(port, False)
+        """Suction (DO0) OFF first, after --release_delay the release output (DO1) ON for release_time, then DO1
+        OFF: the suction is closed again and the pump can build pressure for the next parcel."""
+        if not self.keep_on:
+            for port in self.outputs:
+                self._set(port, False)
+            print(f"[VACUUM] suction OFF (outputs {self.outputs})")
         if self.release_port is None:
-            print(f"[VACUUM] OFF (outputs {self.outputs})")
             return
+        if not self.keep_on and self.release_delay:
+            self._sleep(self.release_delay)        # suction is fully OFF before the blow-off starts
         self._set(self.release_port, True)
-        print(f"[VACUUM] suction OFF (DO{self.outputs}) + release ON (DO{self.release_port}) "
-              f"for {self.release_time:g} s")
+        print(f"[VACUUM] release ON (DO{self.release_port}) for {self.release_time:g} s")
         try:
-            time.sleep(self.release_time)
-        finally:
+            self._sleep(self.release_time)
+        finally:                                   # the blow-off valve is ALWAYS switched off again
             self._set(self.release_port, False)
             print(f"[VACUUM] release OFF (DO{self.release_port})")
 
+    def force_off(self):
+        """Suction output(s) OFF no matter what keep_on says (end of the run)."""
+        for port in self.outputs:
+            self._set(port, False)
+        print(f"[VACUUM] suction OFF (outputs {self.outputs})")
+
     def set(self, on, active=None):
+        if not on and self.keep_on:
+            print("[VACUUM] suction stays ON (keep_suction)")
+            return
         ports = (self.outputs if len(self.outputs) == 1 or active is None
                  else [o for o, a in zip(self.outputs, active) if a])
         for port in ports:
@@ -91,12 +109,16 @@ class Vacuum:
         print(f"[VACUUM] {'ON' if on else 'OFF'} (outputs {ports}{', tool IO' if self.tool_io else ''})")
 
 
-def measure_and_plan(cell, args, plan_fn):
-    """Capture at the current pose and plan in the base frame."""
+def measure_and_plan(cell, args, plan_fn, camera=None):
+    """Capture at the current pose and plan in the base frame.
+
+    camera: a CameraSession (or open raw camera) to capture with and leave open; None = open the
+    camera for this one image and close it again.
+    """
     from suction_pick.vision.camera import capture
     cell.wait_still()
     T_base_cam = cell.flange() @ cell.T_flange_optical  # mm, valid while the arm is still
-    bgr, depth, K = capture(args.frames)
+    bgr, depth, K = capture(args.frames) if camera is None else capture(args.frames, camera=camera)
     points = transform(T_base_cam, depth_to_points(depth, K))
     return plan_fn(bgr, depth, K, points, T_base_cam)
 
@@ -120,17 +142,22 @@ def equivalent_grasps(g):
     return [g, turned]
 
 
-def linear_chain_problem(cell, poses, names, max_step_deg=30.0, j5_min_deg=5.0):
+_SOLVE = object()   # linear_chain_problem(q_first=...): "solve the first pose yourself"
+
+
+def linear_chain_problem(cell, poses, names, max_step_deg=30.0, j5_min_deg=5.0, q_first=_SOLVE):
     """Check that straight-line (MoveL) moves through `poses` stay in ONE joint configuration.
 
     The first pose is reached by a PTP move, so it may use any configuration; each next pose
     is solved close to the previous solution. A large joint jump or a wrist (J5) near 0 deg
     means the controller would stop the MoveL with fault 1/33/34 (configuration change /
     singular pose). Returns a description of the problem, or None.
+    q_first: the IK solution of poses[0] (cell.reachable(poses[0]); None = known unreachable) if the
+    caller already has it, which saves one round trip to the controller.
     """
     ref = None
     for pose, name in zip(poses, names):
-        q = cell.reachable(pose, ref)
+        q = q_first if (ref is None and q_first is not _SOLVE) else cell.reachable(pose, ref)
         if q is None:
             return f"{name} is unreachable"
         if abs(q[4]) < j5_min_deg:
@@ -149,7 +176,7 @@ def make_arm_walls(robot, args):
         return None
     from suction_pick.robot import arm
     from suction_pick.robot import workcell
-    bin_ = workcell.load()
+    bin_ = workcell.for_args(args)
     if bin_ is None:
         return None
     err = arm.model_error(robot)
@@ -222,7 +249,7 @@ def make_fence(robot, cell, args):
     from suction_pick.robot import workcell
     from suction_pick.app.cli import build_config
     from suction_pick.planning.planner import ee_model
-    bin_ = workcell.load()
+    bin_ = workcell.for_args(args)
     if bin_ is None:
         print("[FENCE] off: no bin.json (measure the board with:  python run.py bin)")
         return None
@@ -234,13 +261,48 @@ def make_fence(robot, cell, args):
                  cell.T_flange_gripper, margin=args.fence_margin, arm_walls=make_arm_walls(robot, args))
 
 
-def go_home(cell, robot, vel):
+def go_home(cell, robot, vel, settle=None):
     print(f"[MOVE] home: {np.round(HOME_POSE, 1).tolist()} (flange, vel {vel})")
     home_pos(robot, vel=vel)
-    cell.wait_still()
+    cell.wait_still(settle)
 
 
-def run(args, plan_fn):
+def choose_route(cell, grasps, args, q_now, q_home, arm_walls, say=print):
+    """First grasp (best score first) that has a safe, reachable route: (index, grasp, waypoints,
+    arm_report), or None. Each grasp is tried as is and, for a symmetric cup layout, turned 180 deg
+    about the approach axis; of the usable ones the least wrist / arm motion from `q_now` wins.
+    Shared by `pick` and `pick_qr` (and the continuous loop). Prints through `say`."""
+    now = np.asarray(q_now, float)
+    for i, grasp in enumerate(grasps):
+        options = []  # (largest joint change from now, grasp, waypoints, report)
+        for g in equivalent_grasps(grasp):
+            wps = waypoints(g, args)
+            q_pre = cell.reachable(wps["pre-grasp"])  # solved once: chain check + joint change
+            problem = linear_chain_problem(cell, [wps["pre-grasp"], wps["grasp"], wps["lift"]],
+                                           ["pre-grasp", "grasp", "lift"], q_first=q_pre)
+            if problem:
+                say(f"[IK] grasp #{i + 1}: {problem}")
+                continue
+            route, report = plan_route(cell, wps, now, q_home, arm_walls, args)
+            if route is None:
+                say(f"[ARM] grasp #{i + 1}{' (turned 180)' if g is not grasp else ''}: {report[0]}")
+                continue
+            options.append((float(np.max(np.abs(np.subtract(q_pre, now)))), g, route, report))
+        if not options:
+            say(f"[IK] grasp #{i + 1}: not usable; trying the next one")
+            continue
+        change, g, wps, arm_report = min(options, key=lambda o: o[0])  # least wrist/arm motion
+        say(f"[IK] grasp #{i + 1}: largest joint change to pre-grasp {change:.0f} deg"
+            f"{' (cups turned 180 deg: same grasp, less wrist motion)' if g is not grasp else ''}")
+        say("[ARM] whole-arm distance to the cubicle per move: " + " | ".join(arm_report))
+        return i, g, wps, arm_report
+    return None
+
+
+def startup(args):
+    """Connect, clear a controller fault (asks), switch to automatic (--execute), load the camera
+    calibration, build the Cell, check that HOME has an IK solution, start the live fence.
+    Returns (robot, cell, fence). SystemExit('[ABORT] ...') if the robot cannot be used."""
     robot = connect_robot()
     st = robot.robot_state_pkg
     try:
@@ -264,73 +326,121 @@ def run(args, plan_fn):
                 None if args.use_tool_rotation else cam_rpy, cam_xyz=cam_xyz)
     home_joints(robot)  # raises if the home pose has no IK solution
     fence = make_fence(robot, cell, args)
+    return robot, cell, fence
 
-    def mv(kind, pose, vel, label):
-        """Move, watched by the live virtual-wall monitor (if a bin is set up)."""
-        with (fence.watch(label) if fence else contextlib.nullcontext()):
-            (cell.move_ptp if kind == "ptp" else cell.move)(pose, vel, label)
 
-    def home(label):
-        with (fence.watch(label) if fence else contextlib.nullcontext()):
-            go_home(cell, robot, args.home_vel)
-    if args.start_home:  # default: always measure from the same (home) pose
-        flange = call("GetActualToolFlangePose", robot.GetActualToolFlangePose())
-        dist = float(np.linalg.norm(np.subtract(flange[:3], HOME_POSE[:3])))
-        if dist < 1.0:
-            print("[HOME] Already at the home pose.")
-        elif not args.execute:
-            print(f"[DRY RUN] Robot is {dist:.0f} mm from home; --execute would move home first. "
-                  "Measuring here instead.")
-        elif input(f"Robot is {dist:.0f} mm from home. Type 'y' to move home ({args.home_vel:g}% speed) "
-                   "and start: ").strip().lower() == "y":
-            try:
-                home("home (start)")
-            except FenceStop as exc:
-                print(f"[FENCE] STOPPED: {exc}. Jog the robot clear on the pendant.")
-                return 1
-            except KeyboardInterrupt:
-                robot.StopMotion()
-                print("\n[STOP] Ctrl+C -> StopMotion")
-                return 130
-        else:
-            print("Cancelled.")
-            return 0
+class Motor:
+    """The suction motor (pump) on its own digital output: ON for the whole run, OFF only when the run ends."""
+
+    def __init__(self, robot, port, tool_io=False):
+        self.robot, self.port, self.tool_io = robot, int(port), tool_io
+        self.enabled = self.port >= 0
+
+    def _set(self, on):
+        fn = self.robot.SetToolDO if self.tool_io else self.robot.SetDO
+        call(f"{'SetToolDO' if self.tool_io else 'SetDO'}({self.port}, {int(on)})", fn(self.port, int(on), 0, 0))
+
+    def on(self):
+        if self.enabled:
+            self._set(True)                       # idempotent: safe to repeat at the start of every cycle
+
+    def off(self):
+        if self.enabled:
+            self._set(False)
+            print(f"[MOTOR] suction motor OFF (DO{self.port})")
+
+
+def descend_with_suction(mv, vacuum, wps, grasp, args, check=lambda: None):
+    """Hover -> straight down to `--suction_start_mm` above the grasp point (fast) -> suction ON -> the last
+    stretch down to the grasp (slow, cups seal). The suction used to start at the hover point, which can be
+    300+ mm above the parcel (the bin walls set the hover height): it ran for the whole descent. Same straight
+    line as the planned, collision-checked approach, only split in two."""
+    start_mm = float(getattr(args, "suction_start_mm", 30.0))
+    hover_to_grasp = float(np.linalg.norm(np.subtract(wps["pre-grasp"][:3], wps["grasp"][:3])))
+    if 0 < start_mm < hover_to_grasp - 5.0:
+        near = tool_pose(grasp.tcp + start_mm * grasp.R[:, 2], grasp.R_tool)
+        mv("lin", near, VEL_TRAVEL, f"{start_mm:g} mm above the parcel (suction starts here)")
+    check()
+    vacuum.set(True, grasp.active)
+    mv("lin", wps["grasp"], VEL_DESCEND, "grasp", settle=None)    # keeps the settle: cups seal meanwhile
+
+
+MAX_VEL = 60.0     # no move is ever faster than this (% of the controller's maximum), whatever --speed_factor says
+
+
+def scaled_vel(vel, args):
+    """vel (%) x --speed_factor, capped at MAX_VEL. ONE place that makes every movement faster / slower."""
+    return float(min(float(vel) * float(getattr(args, "speed_factor", 1.0)), MAX_VEL))
+
+
+def make_movers(cell, robot, fence, args):
+    """(watch, mv, home): the move wrappers of one pick, watched by the live virtual-wall monitor (if any).
+
+    SETTLE POLICY. Cell waits SETTLE_S (0.6 s) after every move, but that is only needed so the camera
+    sees still frames and the cups can seal; MoveL / MoveJ already block until the move is finished. So
+    mv() / home() do NOT settle by default. Pass settle=None (= the Cell default) where it matters: the
+    move that ends at HOME before the measuring capture, the descent to the grasp (its settle is also
+    vacuum build-up time on top of --vacuum_wait), and before every QR scan (raise_for_scan, move_joint).
+    """
+    def watch(label):
+        return fence.watch(label) if fence else contextlib.nullcontext()
+
+    def mv(kind, pose, vel, label, settle=0.0):
+        with watch(label):
+            (cell.move_ptp if kind == "ptp" else cell.move)(pose, scaled_vel(vel, args), label, settle=settle)
+
+    def home(label, settle=0.0):
+        with watch(label):
+            go_home(cell, robot, scaled_vel(args.home_vel, args), settle=settle)
+    return watch, mv, home
+
+
+def start_at_home(args, robot, home):
+    """--start_home (default): measure from the same HOME pose every time. Returns None to carry on,
+    or the exit code for run(): 0 = cancelled by the user, 1 = stopped at a virtual wall, 130 = Ctrl+C."""
+    if not args.start_home:
+        return None
+    flange = call("GetActualToolFlangePose", robot.GetActualToolFlangePose())
+    dist = float(np.linalg.norm(np.subtract(flange[:3], HOME_POSE[:3])))
+    if dist < 1.0:
+        print("[HOME] Already at the home pose.")
+    elif not args.execute:
+        print(f"[DRY RUN] Robot is {dist:.0f} mm from home; --execute would move home first. "
+              "Measuring here instead.")
+    elif input(f"Robot is {dist:.0f} mm from home. Type 'y' to move home ({args.home_vel:g}% speed) "
+               "and start: ").strip().lower() == "y":
+        try:
+            home("home (start)", settle=None)   # the measuring capture follows: keep the settle
+        except FenceStop as exc:
+            print(f"[FENCE] STOPPED: {exc}. Jog the robot clear on the pendant.")
+            return 1
+        except KeyboardInterrupt:
+            robot.StopMotion()
+            print("\n[STOP] Ctrl+C -> StopMotion")
+            return 130
+    else:
+        print("Cancelled.")
+        return 0
+    return None
+
+
+def run(args, plan_fn):
+    robot, cell, fence = startup(args)
+    _, mv, home = make_movers(cell, robot, fence, args)
+    code = start_at_home(args, robot, home)
+    if code is not None:
+        return code
     grasps = measure_and_plan(cell, args, plan_fn)
     if not grasps:
         print("[PLAN] No grasp found.")
         return 1
 
-    chosen = None
     now = np.array(call("GetActualJointPosDegree", robot.GetActualJointPosDegree()))
-    q_home = home_joints(robot)
-    arm_walls = make_arm_walls(robot, args)
-    for i, grasp in enumerate(grasps):
-        options = []  # (largest joint change from now, grasp, waypoints)
-        for g in equivalent_grasps(grasp):
-            wps = waypoints(g, args)
-            problem = linear_chain_problem(cell, [wps["pre-grasp"], wps["grasp"], wps["lift"]],
-                                           ["pre-grasp", "grasp", "lift"])
-            if problem:
-                print(f"[IK] grasp #{i + 1}: {problem}")
-                continue
-            route, report = plan_route(cell, wps, now, q_home, arm_walls, args)
-            if route is None:
-                print(f"[ARM] grasp #{i + 1}{' (turned 180)' if g is not grasp else ''}: {report[0]}")
-                continue
-            options.append((float(np.max(np.abs(cell.reachable(wps["pre-grasp"]) - now))), g, route, report))
-        if not options:
-            print(f"[IK] grasp #{i + 1}: not usable; trying the next one")
-            continue
-        change, g, wps, arm_report = min(options, key=lambda o: o[0])  # least wrist/arm motion
-        print(f"[IK] grasp #{i + 1}: largest joint change to pre-grasp {change:.0f} deg"
-              f"{' (cups turned 180 deg: same grasp, less wrist motion)' if g is not grasp else ''}")
-        chosen = (i, g, wps)
-        print("[ARM] whole-arm distance to the cubicle per move: " + " | ".join(arm_report))
-        break
-    if chosen is None:
+    route = choose_route(cell, grasps, args, now, home_joints(robot), make_arm_walls(robot, args))
+    if route is None:
         print("[PLAN] None of the grasps is reachable from here.")
         return 1
-    i, g, wps = chosen
+    i, g, wps, _ = route
     print(f"[CLEAR] highest obstacle near the path {g.terms.get('clear_height_mm', 0):.0f} mm above the parcel "
           f"-> hover / lift {approach_distance(g, args):.0f} mm above it (end effector checked against walls)")
     print(f"[PICK] grasp #{i + 1}: {g.n_objects} object(s), cups active {g.active.astype(int).tolist()}, "
@@ -358,7 +468,8 @@ def run(args, plan_fn):
         return 0
 
     vacuum = Vacuum(robot, args.vacuum_do, args.tool_io, len(g.active),
-                    None if args.release_do < 0 else args.release_do, args.release_time)
+                    None if args.release_do < 0 else args.release_do, args.release_time,
+                    release_delay=getattr(args, "release_delay", 0.3))
     if input("Type 'y' to pick: ").strip().lower() != "y":
         print("Cancelled.")
         return 0
@@ -370,8 +481,7 @@ def run(args, plan_fn):
             mv("lin", wps["pre-grasp"], VEL_TRAVEL, "pre-grasp (hover)")
         else:
             mv("ptp", wps["pre-grasp"], VEL_TRAVEL, "pre-grasp (hover)")  # free-space travel
-        vacuum.set(True, g.active)                                    # suction ON at the hover point
-        mv("lin", wps["grasp"], VEL_DESCEND, "grasp")
+        descend_with_suction(mv, vacuum, wps, g, args)                # suction ON only close to the parcel
         time.sleep(args.vacuum_wait)
         if args.vacuum_di is not None:
             ok = call("GetDI", robot.GetDI(args.vacuum_di, 0))
@@ -396,9 +506,16 @@ def run(args, plan_fn):
             if args.home:
                 home("home")
         elif args.home:
-            home("home")                       # carry the parcel home
+            home("home")  
+
+            for i in range(int(min(getattr(args, "home_wait", 5), 5))):      # hold time = --home_wait (default 5 s)
+                rich.print(f"[green]detection of the parcel [/green] : {i}")
+                time.sleep(1)
+                        # carry the parcel home
             vacuum.release()                                          # suction off + release pulse at home
             print("[PICK] Released the parcel at the home pose.")
+            
+
         else:
             print("[PICK] Holding the parcel (suction ON): --no_home and no --place given.")
         print("[PICK] Done: one parcel. Run again for the next one.")

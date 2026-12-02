@@ -80,7 +80,7 @@ def plan_scene(args):
     points = transform(T_base_cam, depth_to_points(depth, K))
     args.frame_name = "robot base frame"
     surface, grasps, _ = run_pipeline(bgr, depth, K, points, T_base_cam, args, cap / f"sim_{stamp()}")
-    bin_ = None if args.no_bin else workcell.load()
+    bin_ = None if args.no_bin else workcell.for_args(args)
     walls = workcell.arm_wall_points(bin_, args.bin_height) if bin_ is not None else None
     T_fg = pose_to_T(TOOL_COORDS[SUCTION_TOOL])
     q_home = arm.ik(pose_to_T(HOME_POSE), HOME_SEED)

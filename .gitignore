@@ -161,3 +161,6 @@ Log/
 
 # suction pick saved setup (bin, camera calibration) is tracked, despite the data/ rule above
 !suction_pick/data/
+.venv/
+__pycache__/
+output/

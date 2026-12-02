@@ -177,17 +177,15 @@ def plan(surface: SurfaceMap, gripper: Gripper, p: PlannerParams, rng=None,
         cent[lb] = c
     keep = max(50, 4 * p.max_detailed // max(1, len(orients)))
     cand, raw, multi = [], 0, 0  # cand: (n_obj, J_center, orientation idx, voxel idx (3,), active (N,))
+    occ = np.argwhere(V)                                           # occupied voxels, C order
+    lo, hi = np.full(3, pad), np.array(V.shape) - pad              # TCP voxels live in [lo, hi)
     for k, R in enumerate(orients):
         offs = np.round((cups_g @ R.T) / l).astype(int)          # cup offsets from TCP, voxels
-        act = np.stack([np.roll(V, tuple(-o), axis=(0, 1, 2)) for o in offs])  # act[i][x] = V[x + o_i]
-        hits = act.sum(axis=0) >= need
-        hits[:pad], hits[-pad:], hits[:, :pad], hits[:, -pad:] = False, False, False, False
-        hits[:, :, :pad], hits[:, :, -pad:] = False, False
-        X = np.argwhere(hits)
+        X = _tcp_hits(V, occ, offs, lo, hi, need)
         if len(X) == 0:
             continue
         raw += len(X)
-        A = np.stack([act[i][tuple(X.T)] for i in range(len(offs))], axis=1)        # (M, N)
+        A = np.stack([V[tuple((X + o).T)] for o in offs], axis=1)                  # (M, N)
         labs = np.stack([L[tuple((X + o).T)] for o in offs], axis=1) * A          # (M, N)
         tcp = bmin + (X - pad + 0.5) * l
         cups = tcp[:, None, :] + (cups_g @ R.T)[None]                              # (M, N, 3)
@@ -195,14 +193,23 @@ def plan(surface: SurfaceMap, gripper: Gripper, p: PlannerParams, rng=None,
         allowed = np.flatnonzero(n_obj <= p.max_objects)   # e.g. 1 = all cups on one parcel
         multi += len(n_obj) - len(allowed)
         best = allowed[np.lexsort((j_center[allowed], -n_obj[allowed]))][:keep]
-        cand += [(int(n_obj[b]), float(j_center[b]), k, X[b], A[b]) for b in best]
+        box = labs.max(axis=1)                                   # the box under the cups (one box per pick)
+        cand += [(int(n_obj[b]), float(j_center[b]), k, X[b], A[b], int(box[b])) for b in best]
     info["raw_candidates"] = raw
     info["dropped_multi_object"] = multi
     if not cand:
         return _fallback(surface, gripper, p, regions, info, obstacles)
     cand.sort(key=lambda c: (-c[0], c[1]))
-    order = range(len(cand))
-    cand = [(k, x, a) for _, _, k, x, a in cand]
+    # Only max_detailed candidates get the (slow) detailed checks. Sorted best-first over ALL boxes, they all
+    # landed on one box once (a warped sheet whose candidates then all failed): the other boxes were never
+    # checked. Share the checks round-robin: each box's best, then each box's 2nd best, ... (same total work).
+    per_box: dict = {}
+    for i, c in enumerate(cand):
+        per_box.setdefault(c[5], []).append(i)
+    queues = sorted(per_box.values(), key=lambda q: q[0])         # the box with the best candidate goes first
+    order = [q[j] for j in range(max(len(q) for q in queues)) for q in queues if j < len(q)]
+    box_of = [c[5] for c in cand]
+    cand = [(k, x, a) for _, _, k, x, a, _ in cand]
 
     # 4-6. detailed checks on the best candidates
     tree = cKDTree(pts)
@@ -212,17 +219,61 @@ def plan(surface: SurfaceMap, gripper: Gripper, p: PlannerParams, rng=None,
         scene = np.vstack([scene, obstacles])
     ee = ee_model(gripper, p.hover_radius)
     grasps, rejected = [], {"normal": 0, "contact": 0, "seal": 0, "collision": 0, "multi_object": 0}
-    for i in order[:p.max_detailed]:
+    work = _CollisionWork(scene)
+    # Budget PER BOX: a box stops being checked once it has `enough` grasps (easy boxes cost a few checks) or
+    # after max_detailed checks (a box near a wall / a higher neighbour needs many before one passes). The old
+    # shared budget let the easy boxes use it up, and the hard box got no grasp at all.
+    enough = max(1, int(getattr(p, "grasps_per_box", 8)))
+    checked: dict = {}
+    found: dict = {}
+    for i in order:
+        b = box_of[i]
+        if found.get(b, 0) >= enough or checked.get(b, 0) >= p.max_detailed:
+            continue
+        checked[b] = checked.get(b, 0) + 1
         k, x, act = cand[i]
         g = _refine(orients[k], bmin + (x - pad + 0.5) * l, act, cups_g, tree, pts, nrm, lab,
-                    scene, ee, regions, p, rejected)
+                    scene, ee, regions, p, rejected, work)
         if g is not None:
             grasps.append(g)
+            found[b] = found.get(b, 0) + 1
+    info["checked_per_box"] = {int(b): n for b, n in checked.items()}
     info["rejected"] = rejected
     grasps = _nms(sorted(grasps, key=lambda g: (-g.n_objects, -g.score)), p)
     if not grasps:
         return _fallback(surface, gripper, p, regions, info, obstacles)
-    return grasps[:p.max_results], info
+    grasps = grasps[:p.max_results]
+    for g in grasps:                 # the two extra terms are only needed for what is returned
+        _finish_terms(g, scene, ee, p)
+    return grasps, info
+
+
+def _tcp_hits(V, occ, offs, lo, hi, need):
+    """TCP voxels x in [lo, hi) where at least `need` cups land on occupied voxels (V[x + o_i]).
+
+    Same rows, same C order as np.argwhere of the dense "sum of shifted grids >= need" mask, but
+    only the few occupied voxels are visited instead of every cell of the grid (the grid has ~10^6
+    cells, a scene a few thousand occupied voxels). Cup offsets are smaller than the grid padding,
+    so x + o never leaves the grid inside [lo, hi): no wrap-around to worry about.
+    """
+    def inside(X):
+        return X[((X >= lo) & (X < hi)).all(axis=1)]
+
+    if need >= len(offs):                      # every cup must be on an occupied voxel
+        X = inside(occ - offs[0])              # x = v - o_0 for every occupied v (keeps C order)
+        for o in offs[1:]:
+            if not len(X):
+                break
+            X = X[V[tuple((X + o).T)]]
+        return X
+    X = np.concatenate([inside(occ - o) for o in offs])   # at least one cup is on an occupied voxel
+    if not len(X):
+        return X
+    dims = tuple(hi - lo)
+    key = np.unique(np.ravel_multi_index(tuple((X - lo).T), dims))   # sorted = C order, no duplicates
+    X = np.column_stack(np.unravel_index(key, dims)) + lo
+    hits = sum(V[tuple((X + o).T)].astype(np.intp) for o in offs) >= need
+    return X[hits]
 
 
 def _coarse_terms(cups, labs, cent):
@@ -268,9 +319,10 @@ def ee_model(gripper, hover_radius=0.0):
 
 def ee_hit_mask(q, ee, p):
     """Which scene points (gripper frame, (N, 3)) are inside the end effector or above it."""
-    hit = (np.abs(q[:, 0]) < ee["half"][0]) & (np.abs(q[:, 1]) < ee["half"][1]) & (q[:, 2] > p.collision_tol)
+    qx, qy, qz = q[:, 0], q[:, 1], q[:, 2]
+    hit = (np.abs(qx) < ee["half"][0]) & (np.abs(qy) < ee["half"][1]) & (qz > p.collision_tol)
     for cx, cy, r, z0 in ee["columns"]:
-        hit |= ((q[:, 0] - cx) ** 2 + (q[:, 1] - cy) ** 2 < r * r) & (q[:, 2] > z0)
+        hit |= ((qx - cx) ** 2 + (qy - cy) ** 2 < r * r) & (qz > z0)
     return hit
 
 
@@ -285,14 +337,54 @@ def clear_height(q, ee):
     return float(max(0.0, q[near, 2].max())) if near.any() else 0.0
 
 
-def _refine(R, tcp, act, cups_g, tree, pts, nrm, lab, scene, ee, regions, p, rejected):
+class _CollisionWork:
+    """The scene laid out for the many collision checks of one plan() call.
+
+    A check needs (scene - tcp) @ R for every scene point. The scene is stored once as (3, N)
+    (long contiguous rows: the subtraction is ~5x faster than on (N, 3) rows) and the matrix
+    product is the same (N, 3) x (3, 3) dgemm as before, only its left operand is read transposed,
+    so q is the same array, bit for bit. Work buffers are reused instead of allocated 400 times.
+    """
+
+    def __init__(self, scene):
+        self.sceneT = np.ascontiguousarray(scene.T)
+        self.d = np.empty(self.sceneT.shape)
+
+    def gripper_frame(self, tcp, R):
+        np.subtract(self.sceneT, tcp[:, None], out=self.d)
+        return self.d.T @ R                                  # == (scene - tcp) @ R
+
+
+def _count_hits(q, ee, p):
+    """ee_collisions(q) on contiguous coordinate rows (same element-wise tests, faster to scan)."""
+    qx, qy, qz = np.ascontiguousarray(q.T)
+    hit = (np.abs(qx) < ee["half"][0]) & (np.abs(qy) < ee["half"][1]) & (qz > p.collision_tol)
+    for cx, cy, r, z0 in ee["columns"]:
+        hit |= ((qx - cx) ** 2 + (qy - cy) ** 2 < r * r) & (qz > z0)
+    return int(hit.sum())
+
+
+def _finish_terms(g, scene, ee, p):
+    """clear_height_mm and turned_clear of a grasp built by _refine(..., work=...)."""
+    q = (scene - g.tcp) @ g.R
+    # The same grasp turned 180 deg (robot may use it for less wrist motion) puts the camera
+    # on the other side: record whether that is clear too.
+    g.terms["turned_clear"] = bool(ee_collisions(q * np.array([-1.0, -1.0, 1.0]), ee, p)
+                                   <= p.collision_max_points)
+    g.terms["clear_height_mm"] = clear_height(q, ee)
+
+
+def _refine(R, tcp, act, cups_g, tree, pts, nrm, lab, scene, ee, regions, p, rejected, work=None):
+    """Full checks of one candidate. With `work` (a _CollisionWork of `scene`) the terms that
+    only depend on the final grasp - clear_height_mm, turned_clear - are left as None: plan()
+    fills them in with _finish_terms() for the few grasps that survive NMS and are returned."""
     active = np.flatnonzero(act)
 
     def contacts(R, cups):
         """Nearest affordable point per active cup, with the paper's Eq. 3 / Eq. 2 checks."""
         out = {}
-        for i in active:
-            dist, j = tree.query(cups[i])
+        dists, nearest = tree.query(cups[active])
+        for i, dist, j in zip(active, dists, nearest):
             if dist > p.contact_tol:                    # Eq. 3
                 rejected["contact"] += 1
                 return None
@@ -329,13 +421,18 @@ def _refine(R, tcp, act, cups_g, tree, pts, nrm, lab, scene, ee, regions, p, rej
     labs = np.zeros(len(cups), int)
     for i, j in idx.items():
         labs[i] = lab[j]
-    q = (scene - tcp) @ R                                # scene in the gripper frame
-    if ee_collisions(q, ee, p) > p.collision_max_points:  # cups, tool body, wrist, camera
-        rejected["collision"] += 1
-        return None
-    # The same grasp turned 180 deg (robot may use it for less wrist motion) puts the camera
-    # on the other side: record whether that is clear too.
-    turned_clear = ee_collisions(q * np.array([-1.0, -1.0, 1.0]), ee, p) <= p.collision_max_points
+    if work is None:
+        q = (scene - tcp) @ R                            # scene in the gripper frame
+        if ee_collisions(q, ee, p) > p.collision_max_points:  # cups, tool body, wrist, camera
+            rejected["collision"] += 1
+            return None
+        turned_clear = ee_collisions(q * np.array([-1.0, -1.0, 1.0]), ee, p) <= p.collision_max_points
+        height = clear_height(q, ee)
+    else:
+        if _count_hits(work.gripper_frame(tcp, R), ee, p) > p.collision_max_points:
+            rejected["collision"] += 1
+            return None
+        turned_clear = height = None
     n_obj, j_center, j_var, j_orient = _terms(cups, act, labs, R, regions)
     if n_obj > p.max_objects:                            # cups on more than one parcel
         rejected["multi_object"] += 1
@@ -344,7 +441,7 @@ def _refine(R, tcp, act, cups_g, tree, pts, nrm, lab, scene, ee, regions, p, rej
     return Grasp(tcp, R, cups, np.asarray(act, bool), labs, n_obj, float(score),
                  {"J_center_mm": j_center, "J_var_mm2": j_var, "J_orient": j_orient,
                   "seal_gap_mm": float(np.abs(gaps - gaps.mean()).max()), "method": "multi-cup",
-                  "clear_height_mm": clear_height(q, ee), "turned_clear": bool(turned_clear)})
+                  "clear_height_mm": height, "turned_clear": None if turned_clear is None else bool(turned_clear)})
 
 
 def _nms(grasps, p, per_object_set=2):

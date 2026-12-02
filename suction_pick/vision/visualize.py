@@ -38,7 +38,8 @@ def draw_clearance(img, surface, grasp, K, T_cam_plan, gripper, params):
     return int(obstacle.sum()), int(hit.sum())
 
 
-def overlay(bgr, surface, grasps, K, T_cam_plan, cup_radius_mm, tilts=(), top=5, gripper=None, params=None):
+def overlay(bgr, surface, grasps, K, T_cam_plan, cup_radius_mm, tilts=(), top=5, gripper=None, params=None,
+            box_numbers=None):
     img = bgr.copy()
     if img.shape[:2] != surface.labels.shape:
         img = cv2.resize(img, surface.labels.shape[::-1])
@@ -60,6 +61,16 @@ def overlay(bgr, surface, grasps, K, T_cam_plan, cup_radius_mm, tilts=(), top=5,
         color = (0, 0, 255) if t["tilted"] else (255, 255, 255)
         cv2.putText(img, text, (u - 40, v + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(img, text, (u - 40, v + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+    for t in tilts:  # BOX 1, 2, 3 ...: the order in which the boxes are picked
+        n = (box_numbers or {}).get(t["region"])
+        if n is None:
+            continue
+        u, v = np.round(project(K, transform(T_cam_plan, np.array([t["centre_mm"]])))[0]).astype(int)
+        cv2.circle(img, (u, v), 20, (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(img, (u, v), 20, (0, 255, 255), 2, cv2.LINE_AA)
+        txt = str(n)
+        (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2)
+        cv2.putText(img, txt, (u - tw // 2, v + th // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2, cv2.LINE_AA)
     for rank, g in reversed(list(enumerate(grasps[:top]))):
         color = COLORS[rank % len(COLORS)]
         cam = transform(T_cam_plan, np.vstack([g.cups, g.tcp]))
